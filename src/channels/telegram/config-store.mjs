@@ -6,12 +6,14 @@ import {
 } from '../shared/token-config-store.mjs';
 import { normalizeGroupTriggers } from './group-triggers.mjs';
 import {
+  normalizeThinkingCheckButton,
   normalizeThinkingIntervalSeconds,
   normalizeThinkingNumbering,
 } from '../shared/thinking-cadence.mjs';
 
 export {
   DEFAULT_THINKING_INTERVAL_SECONDS,
+  normalizeThinkingCheckButton,
   normalizeThinkingIntervalSeconds,
   normalizeThinkingNumbering,
   SET_THINKING_CADENCE_ENDPOINT,
@@ -37,7 +39,7 @@ export const TELEGRAM_ACCESS_MODES = Object.freeze({
   privateAllowlist: 'private-allowlist',
 });
 
-const TELEGRAM_USER_ID = /^[1-9]\d{0,15}$/;
+export const TELEGRAM_USER_ID = /^[1-9]\d{0,15}$/;
 
 export function normalizeTelegramAllowedUsers(value) {
   if (value === undefined) return Object.freeze([]);
@@ -70,18 +72,23 @@ export function normalizeTelegramAccessPolicy(value = {}) {
 }
 
 function normalizeTelegramBotExtension(value) {
+  // Written only for newly saved identities; absent on legacy disk records.
+  const senderAccessDefault = value.senderAccessDefault === 'allowlist' ? 'allowlist' : undefined;
   const hasAccessMode = Object.hasOwn(value, 'accessMode');
   const hasAllowedUsers = Object.hasOwn(value, 'allowedUsers');
   const hasThinkingTraces = Object.hasOwn(value, 'thinkingTraces');
   const hasGroupTriggers = Object.hasOwn(value, 'groupTriggers');
   const hasThinkingNumbering = Object.hasOwn(value, 'thinkingNumbering');
   const hasThinkingInterval = Object.hasOwn(value, 'thinkingIntervalSeconds');
+  const hasThinkingCheckButton = Object.hasOwn(value, 'thinkingCheckButton');
   const hasSendLimit = Object.hasOwn(value, 'sendLimitPerMinute');
   if (!hasAccessMode && !hasAllowedUsers && !hasThinkingTraces && !hasGroupTriggers
-    && !hasThinkingNumbering && !hasThinkingInterval && !hasSendLimit) return {};
+    && !hasThinkingNumbering && !hasThinkingInterval && !hasThinkingCheckButton
+    && !hasSendLimit && !senderAccessDefault) return {};
   try {
     const policy = normalizeTelegramAccessPolicy(value);
     return {
+      ...(senderAccessDefault ? { senderAccessDefault } : {}),
       ...(hasAccessMode ? { accessMode: policy.accessMode } : {}),
       ...(hasAllowedUsers || hasAccessMode ? { allowedUsers: policy.allowedUsers } : {}),
       // Explicit field is kept; an absent field stays absent.
@@ -93,6 +100,9 @@ function normalizeTelegramBotExtension(value) {
         ? { thinkingNumbering: normalizeThinkingNumbering(value.thinkingNumbering) } : {}),
       ...(hasThinkingInterval
         ? { thinkingIntervalSeconds: normalizeThinkingIntervalSeconds(value.thinkingIntervalSeconds) }
+        : {}),
+      ...(hasThinkingCheckButton
+        ? { thinkingCheckButton: normalizeThinkingCheckButton(value.thinkingCheckButton) }
         : {}),
       // Stored clamped so a bad value never reaches the runtime.
       ...(hasSendLimit ? { sendLimitPerMinute: normalizeSendLimitPerMinute(value.sendLimitPerMinute) } : {}),
@@ -121,6 +131,11 @@ export class TelegramConfigStore extends TokenBotConfigStore {
 
   async save(value) {
     const previous = value?.platformId ? this.getByPlatformId(String(value.platformId)) : null;
-    return super.save({ ...previous, ...value });
+    return super.save({
+      ...previous, ...value,
+      // Persist before runtime/workspace initialization so an interrupted bind
+      // cannot be mistaken for a legacy bot at the next startup.
+      ...(!previous ? { senderAccessDefault: 'allowlist' } : {}),
+    });
   }
 }

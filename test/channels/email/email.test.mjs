@@ -1148,10 +1148,31 @@ function stubCli(queue) {
       const next = queue.shift();
       if (next === undefined) throw new Error(`unexpected CLI call: ${args.join(' ')}`);
       if (next instanceof Error) return Promise.reject(next);
+      if (next.document) {
+        return Promise.resolve({
+          stdout: JSON.stringify(next.document), stderr: '', exitCode: 0, ...next,
+        });
+      }
       return Promise.resolve({ document: next, stdout: JSON.stringify(next), stderr: '', exitCode: 0 });
     },
   };
 }
+
+test('Agent Mail normalizes bare RFC Message-IDs without inventing missing ids', async () => {
+  const { normalizeAgentMailMessage } = await import(
+    '../../../src/channels/email/transports/agent-mail.mjs'
+  );
+  const messageId = (value) => normalizeAgentMailMessage({
+    message_id: 'msg_1', rfc_message_id: value,
+  }).messageId;
+  assert.equal(messageId('mis_123@example.com'), '<mis_123@example.com>');
+  assert.equal(messageId('  Mis_123@example.com\t'), '<Mis_123@example.com>');
+  assert.equal(messageId('  <mis_123@example.com>  '), '<mis_123@example.com>');
+  for (const value of [undefined, null, '', '  ']) assert.equal(messageId(value), '');
+  for (const value of ['msg_1', 'two ids@example.com', 'id@@example.com', '<id@example.com']) {
+    assert.deepEqual(parseMessageIds(messageId(value)), []);
+  }
+});
 
 test('the agent mailbox lists, reads and threads through the CLI', async () => {
   // The list carries only a snippet; the body and the RFC Message-ID come from
@@ -1171,7 +1192,8 @@ test('the agent mailbox lists, reads and threads through the CLI', async () => {
     { ok: true, data: { message_id: 'msg_1', rfc_message_id: '<rfc-1@x>', body: 'body one',
       from: { email: 'a@x.com' }, to: [{ email: 'bot@agent.qq.com' }], subject: 'First' } },
     { ok: true, data: { message_id: 'msg_2', rfc_message_id: '<rfc-2@x>', body: 'body two',
-      from: { email: 'a@x.com' }, to: [{ email: 'bot@agent.qq.com' }], subject: 'Second' } },
+      from: { email: 'a@x.com' }, to: [{ email: 'bot@agent.qq.com' }], subject: 'Second',
+      in_reply_to: '<rfc-1@x>', references: ['<rfc-1@x>', '<rfc-0@x>'] } },
   ]);
   const transport = createAgentMailTransportForTests({
     config: { address: 'bot@agent.qq.com' }, runCliImpl: cli.impl,
@@ -1182,9 +1204,27 @@ test('the agent mailbox lists, reads and threads through the CLI', async () => {
   assert.deepEqual(messages.map((m) => m.uid), ['msg_1', 'msg_2'], 'oldest first');
   assert.deepEqual(messages.map((m) => m.messageId), ['<rfc-1@x>', '<rfc-2@x>'],
     'the RFC Message-ID is the thread key');
+  assert.equal(messages[1].inReplyTo, '<rfc-1@x>', 'In-Reply-To is kept for thread resolution');
+  assert.deepEqual(messages[1].references, ['<rfc-1@x>', '<rfc-0@x>'],
+    'the References chain is kept for thread resolution');
   assert.deepEqual(messages.map((m) => m.text), ['body one', 'body two'], 'bodies are read');
   assert.ok(cli.calls.some((c) => c.args[0] === 'message' && c.args[1] === '+read'),
     'the body came from a per-message read');
+});
+
+test('an Agent mailbox reply with References joins the existing conversation', async () => {
+  const { normalizeAgentMailMessage } = await import(
+    '../../../src/channels/email/transports/agent-mail.mjs'
+  );
+  const state = new EmailStateStore(join(tmpdir(), 'unused-agent-mail-thread.json'));
+  state.rememberThreadId('<root@x>', '<root@x>');
+  const message = normalizeEmail(normalizeAgentMailMessage({
+    message_id: 'msg_2', rfc_message_id: '<reply@x>', body: 'body', subject: 'Re: First',
+    from: { email: 'a@x.com' }, to: [{ email: 'bot@agent.qq.com' }],
+    in_reply_to: '<root@x>', references: ['<root@x>'],
+  }), { address: 'bot@agent.qq.com', state });
+  assert.equal(message.conversationId, '<root@x>',
+    'the References chain must resolve to the original conversation, not this reply’s own id');
 });
 
 test('the agent mailbox stops at the cursor and filters unlisted senders', async () => {
@@ -1236,6 +1276,30 @@ test('a reply completes the CLI two-step confirmation', async () => {
   const bodyAt = sends[0].args.indexOf('--body');
   assert.ok(bodyAt >= 0, 'the body is passed with --body');
   assert.equal(sends[0].args[bodyAt + 1], 'hello');
+});
+
+test('a reply reports the sent Message-ID so the next reply can resolve the thread', async () => {
+  const { createAgentMailTransportForTests } = await import(
+    '../../../src/channels/email/transports/agent-mail.mjs'
+  );
+  const cli = stubCli([
+    { ok: true, data: { confirmation_required: true, confirmation_token: 'ct_1', summary: 'send?' } },
+    { document: { ok: true, data: { queued: true } },
+      stderr: 'tip: agently-cli message +read --id msg_9\n' },
+    { ok: true, data: { message_id: 'msg_9', rfc_message_id: 'sent@x' } },
+  ]);
+  const transport = createAgentMailTransportForTests({
+    config: { address: 'bot@agent.qq.com' }, runCliImpl: cli.impl,
+  });
+  const result = await transport.sendReply({
+    to: 'a@x.com', subject: 'Re: Hi', text: 'hello', transportMessageId: 'msg_5',
+  });
+  assert.equal(result.sent, true);
+  assert.equal(result.messageId, '<sent@x>',
+    'the runtime needs the sent Message-ID for rememberReply()');
+  const read = cli.calls.find((c) => c.args[0] === 'message' && c.args[1] === '+read');
+  assert.ok(read, 'the uid from the reply tip is read back');
+  assert.equal(read.args[read.args.indexOf('--id') + 1], 'msg_9');
 });
 
 test('a CLI failure surfaces its own message, not the exit code', async () => {
@@ -1574,7 +1638,7 @@ test('a turn waiting on approval does not stop later mail being read', async () 
  * towards older mail. Reads are counted per id so a test can prove a handled
  * message is never downloaded twice.
  */
-function pagedAgentMailbox({ total = 30, pageSize = 25, newest = 30, prefix = 'msg_' } = {}) {
+function pagedAgentMailbox({ total = 30, pageSize = 25, newest = 30, prefix = 'msg_', bareIds = false } = {}) {
   // Ids ascend with age: msg_30 is the newest, msg_1 the oldest.
   const oldest = newest - total + 1;
   const ordered = [];
@@ -1616,7 +1680,7 @@ function pagedAgentMailbox({ total = 30, pageSize = 25, newest = 30, prefix = 'm
       reads.push(id);
       const n = id.replace(prefix, '');
       return reply({
-        message_id: id, rfc_message_id: `<rfc-${n}@x>`, body: `body ${n}`,
+        message_id: id, rfc_message_id: bareIds ? `rfc-${n}@x` : `<rfc-${n}@x>`, body: `body ${n}`,
         from: { email: 'a@x.com' }, subject: `Subject ${n}`,
       });
     }
@@ -2053,6 +2117,29 @@ async function waitFor(predicate, describe, { tries = 200, stepMs = 10 } = {}) {
   }
   assert.fail(describe());
 }
+
+test('Agent Mail delivers a bare RFC Message-ID once and advances the polling cursor', async (t) => {
+  const { createAgentMailTransportForTests } = await import(
+    '../../../src/channels/email/transports/agent-mail.mjs'
+  );
+  const inbox = pagedAgentMailbox({ total: 1, newest: 1, bareIds: true });
+  const transport = createAgentMailTransportForTests({
+    config: { address: 'b@y.com' }, runCliImpl: inbox.impl,
+  });
+  const { runtime, asks, state } = await startDeliveryRuntime(t, {
+    mailbox: (options) => transport.listMessages(options),
+  });
+  await state.setCursor('msg_0');
+  await runtime.start();
+  await waitFor(() => inbox.list.length >= 2, () => 'the mailbox did not poll twice');
+  await runtime.whenIdle();
+
+  assert.equal(state.cursor(), 'msg_1');
+  assert.deepEqual(inbox.reads, ['msg_1']);
+  assert.equal(asks.length, 1);
+  assert.match(asks[0].text, /body 1/);
+  assert.equal(state.hasSeen('<rfc-1@x>'), true);
+});
 
 test('a normal mail reaches the Harness exactly once', async (t) => {
   // The poll loop stopped awaiting `accept` so a parked turn cannot stall the

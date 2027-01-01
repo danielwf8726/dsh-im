@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
-import { activeHarnessInteractionOwner, clearModelCatalogCache, hasActiveHarnessInteractionOwner, harnessToolCallFromEvent, HarnessInteractionError } from '../../src/channels/shared/harness-client.mjs';
+import { activeHarnessInteractionOwner, clearModelCatalogCache, harnessToolCallFromEvent, HarnessInteractionError } from '../../src/channels/shared/harness-client.mjs';
 import { extractConnectionEvidence } from '../../src/channels/shared/connection-error.mjs';
+import { latestTurnEvents } from '../../src/channels/shared/session-log.mjs';
 import { harnessPeer } from './harness-peer.mjs';
 import { sameWorkspacePath } from '../../src/channels/shared/default-workspace.mjs';
+import { rootScope } from './root-scope.mjs';
 
 const modernApis = new WeakMap();
 
@@ -62,13 +64,18 @@ function adoptionError(code, message) {
   return error;
 }
 
-function sessionEvents(session) {
-  if (typeof session?.snapshotEvents === 'function') {
-    const events = session.snapshotEvents();
-    if (Array.isArray(events)) return events;
+const INTERACTION_EVENTS = new Set([
+  'turn/start', 'turn/end', 'user/message', 'approval/asked', 'approval/decided',
+  'tool/call', 'tool/ptc-dispatch-start', 'tool/code-dispatch-start',
+]);
+
+function interactionEvents(session) {
+  if (typeof session?.snapshotEvents !== 'function' && !Array.isArray(session?.events)) return null;
+  const events = [];
+  for (const event of latestTurnEvents(session)) {
+    if (INTERACTION_EVENTS.has(event.type)) events.push(event);
   }
-  const events = session?.events;
-  return Array.isArray(events) ? events : null;
+  return events.reverse();
 }
 
 function matchesQuestions(value, pending) {
@@ -396,7 +403,7 @@ class ModernHarnessApi {
         };
       }
     }
-    const page = await this.#invoke('session', 'page', {
+    const page = await this.#invoke('session', 'events', {
       request: {
         address: { kind: 'session', sessionId },
         throughSeq: cursor,
@@ -465,6 +472,11 @@ class ModernHarnessApi {
   }
 
   #modelCatalog(signal) {
+    // DSH 0.3 moved the catalog to a separate controller. Check before dispatch so
+    // an access denial or provider failure never triggers a second request.
+    if (typeof this.#scope.get?.('modelController')?.catalog === 'function') {
+      return this.#invoke('models', 'catalog', {}, signal);
+    }
     return this.#invoke('session', 'modelCatalog', {}, signal);
   }
 
@@ -530,16 +542,14 @@ class ModernHarnessApi {
     for (const subscription of this.#mux) subscription.push(frame);
   }
 
-  #claimableAgent(agent) {
-    const session = agent?.session;
-    const sessionId = session?.id ?? agent?.id;
-    const events = sessionEvents(session);
-    if (typeof sessionId !== 'string' || !events) return null;
-    return hasActiveHarnessInteractionOwner(
-      this.#scope,
-      sessionId,
-      events,
-    ) ? { sessionId, events } : null;
+  // Query a whole Session for the prompt guard, or a particular claim on
+  // reconnect. Never return another client's question or its RPC id.
+  hasPendingQuestion(sessionId, rpcId) {
+    if (rpcId !== undefined) return this.#pendingQuestions.get(rpcId)?.sessionId === sessionId;
+    for (const pending of this.#pendingQuestions.values()) {
+      if (pending.sessionId === sessionId) return true;
+    }
+    return false;
   }
 
   #questionFrame(pending) {
@@ -554,8 +564,10 @@ class ModernHarnessApi {
   }
 
   #requestQuestion(request, next) {
-    const owner = this.#claimableAgent(request?.agent);
-    const sessionId = owner?.sessionId ?? request?.agent?.session?.id ?? request?.agent?.id;
+    const session = request?.agent?.session;
+    const sessionId = session?.id ?? request?.agent?.id;
+    const events = interactionEvents(session);
+    const owner = events && activeHarnessInteractionOwner(this.#scope, sessionId, events);
     if (typeof sessionId !== 'string'
       || (!owner && typeof this.#deliveryService?.presentSessionSyncQuestion !== 'function')) return next();
     const turnSignal = request.signal;
@@ -592,6 +604,11 @@ class ModernHarnessApi {
     // whoever happened to be looking at that Session with a card they could not
     // answer. Racing keeps both surfaces usable: the first answer wins.
     const im = this.#askThroughIm(request, { sessionId }, { broadcast: Boolean(owner) });
+    if (owner && !owner.reconnect) {
+      console.info('[dsh-im] Harness question waiting for reconnect:', JSON.stringify({
+        sessionId, interactionId: im.interaction.interactionId,
+      }));
+    }
     let imAvailable = true;
     let nativeError;
     const withdraw = () => {
@@ -738,10 +755,12 @@ class ModernHarnessApi {
   #requestApproval(request, next) {
     const session = request?.agent?.session;
     const sessionId = session?.id ?? request?.agent?.id;
-    const events = sessionEvents(session);
+    const events = interactionEvents(session);
     if (typeof sessionId !== 'string' || !events) return next();
     const owner = activeHarnessInteractionOwner(this.#scope, sessionId, events);
-    if (owner && !owner.competitiveApprovals) return this.#requestExclusiveApproval(request, next);
+    if (owner && !owner.competitiveApprovals) {
+      return this.#requestExclusiveApproval(request, next, { sessionId, events });
+    }
     if (!owner && typeof this.#deliveryService?.presentSessionSyncApproval !== 'function') return next();
     const turnSignal = request.signal;
     if (turnSignal?.aborted) return Promise.resolve('cancelled');
@@ -852,9 +871,7 @@ class ModernHarnessApi {
     return result;
   }
 
-  #requestExclusiveApproval(request, next) {
-    const owner = this.#claimableAgent(request?.agent);
-    if (!owner) return next();
+  #requestExclusiveApproval(request, next, owner) {
     if (request.signal?.aborted) return Promise.resolve('cancelled');
     const claimed = new Set([...this.#pendingApprovals.values()].map((entry) => entry.approvalId));
     const decided = new Set();
@@ -961,7 +978,7 @@ class ModernHarnessApi {
 
 /** Create one modern compatibility API per Cordis Host root. */
 export function modernHarnessApi(ctx, { deliveryService } = {}) {
-  const scope = ctx?.root ?? ctx;
+  const scope = rootScope(ctx);
   if (!scope || !['object', 'function'].includes(typeof scope)) {
     throw new TypeError('dsh-im requires a Cordis Host context');
   }

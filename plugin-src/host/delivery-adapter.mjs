@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import {
   conversationKeyMatchesTarget,
+  deliverySuggestionEntriesFromSessions,
   deliverySuggestionFromConversationKey,
   deliverySuggestionsFromSessions,
   privateConversationKeyMatchesTarget,
   privateDeliverySuggestionFromConversationKey,
   resolveConversationKey,
 } from './delivery-suggestions.mjs';
-import { parseConversationKey } from '../../src/channels/shared/conversation/describe.mjs';
+import {
+  AMBIGUOUS_SESSION, parseConversationKey, sessionConversationKey,
+} from '../../src/channels/shared/conversation/describe.mjs';
 import { withSessionBindingLock } from '../../src/channels/shared/session-binding-lock.mjs';
 import { dsBotError } from './ds-bot-client.mjs';
 
@@ -221,12 +224,10 @@ export function sessionSyncTarget(channel, workspaces, configured) {
 }
 
 /** Describe the conversation of one channel's state that owns `sessionId`. */
-function describeFromState(state, sessionId, channel) {
-  const sessions = stateSessions(state);
-  if (!sessions) return null;
-  const conversationKey = Object.keys(sessions).find((key) => sessions[key] === sessionId);
-  if (!conversationKey) return null;
-  const snapshot = typeof state.snapshot === 'function' ? state.snapshot() : null;
+function describeFromState(state, sessionId, channel, requireUnique = false) {
+  const snapshot = state?.snapshot?.();
+  const conversationKey = sessionConversationKey(snapshot?.sessions, sessionId, { requireUnique });
+  if (!conversationKey || conversationKey === AMBIGUOUS_SESSION) return conversationKey || null;
   const authors = snapshot?.authors && typeof snapshot.authors === 'object'
     && !Array.isArray(snapshot.authors) ? snapshot.authors : null;
   const parsed = parseConversationKey(conversationKey, { channel });
@@ -253,24 +254,22 @@ function botIdsOfChannel(workspaces) {
 }
 
 /** The bot and the conversation binding that own `sessionId`, awaiting each state. */
-async function findBySession(workspaces, stateOf, sessionId, channel) {
+async function findBySession(workspaces, stateOf, sessionId, channel, requireUnique) {
   if (typeof sessionId !== 'string' || sessionId === '') return null;
+  let found = null;
   for (const botId of botIdsOfChannel(workspaces)) {
-    let state;
+    let binding;
     try {
-      state = await stateOf(botId);
+      binding = describeFromState(await stateOf(botId), sessionId, channel, requireUnique);
     } catch {
       continue;
     }
-    let binding = null;
-    try {
-      binding = describeFromState(state, sessionId, channel);
-    } catch {
-      continue;
-    }
-    if (binding !== null) return { botId, binding };
+    if (!binding) continue;
+    if (found || binding === AMBIGUOUS_SESSION) return AMBIGUOUS_SESSION;
+    found = { botId, binding };
+    if (!requireUnique) break;
   }
-  return null;
+  return found;
 }
 
 /**
@@ -303,6 +302,25 @@ function stateSessions(state) {
   if (!state || typeof state.snapshot !== 'function') return null;
   const sessions = state.snapshot()?.sessions;
   return sessions && typeof sessions === 'object' && !Array.isArray(sessions) ? sessions : null;
+}
+
+/**
+ * Conversation context for one delivery suggestion, from the recorded last
+ * author. Only what a reader needs to recognise the conversation survives:
+ * an optional display name and the ISO timestamp of the last inbound message.
+ * Nothing the channel did not already expose as speaker metadata is kept, and
+ * a missing or malformed record yields no context at all.
+ */
+function suggestionContext(author) {
+  if (!author || typeof author !== 'object' || Array.isArray(author)) return {};
+  const context = {};
+  if (typeof author.senderName === 'string' && author.senderName) {
+    context.speakerName = author.senderName.slice(0, 80);
+  }
+  if (typeof author.at === 'string' && author.at) {
+    context.lastSpokeAt = author.at;
+  }
+  return Object.keys(context).length ? { context } : {};
 }
 
 function sessionSyncView(channel, target, sessions, configured) {
@@ -377,8 +395,12 @@ export function createDeliveryAdapter({
     // private-chat only.
     const routeOptions = { allowParts: method !== 'presentSessionSyncQuestion', privateOnly: true };
     const original = await syncTarget(botId, targetId, sessionId, routeOptions);
-    if (typeof coreController[method] !== 'function') return false;
+    if (typeof coreController[method] !== 'function') {
+      options.onUnsupported?.();
+      return false;
+    }
     const validate = async () => {
+      if (await options.sessionSyncDisabled?.()) throw sessionSyncUnavailable('Session sync disabled');
       const current = await syncTarget(botId, targetId, sessionId, routeOptions);
       if (current.conversationKey !== original.conversationKey || current.dsBotId !== original.dsBotId
         || options.signal?.aborted) throw sessionSyncUnavailable('The interaction route changed or ended');
@@ -417,14 +439,41 @@ export function createDeliveryAdapter({
         throw Object.assign(new Error('capability-unavailable'), { code: 'capability-unavailable' });
       return coreController.replyChecked(botId, route, text, options);
     },
-    describeAccount: (botId) => {
+    describeAccount: (botId, options) => {
       if (typeof coreController.describeDeliveryAccount !== 'function') {
         const error = new Error('Verified account capability unavailable');
         error.code = 'capability-unavailable';
         throw error;
       }
-      return coreController.describeDeliveryAccount(botId);
+      return coreController.describeDeliveryAccount(botId, options);
     },
+    ...(channel === 'feishu' && typeof coreController.deliverProactiveCard === 'function' ? {
+      // The synchronous read is repeated inside the SDK dispatch callback, after
+      // every await that could have allowed an edit to the saved target.
+      cardTargetFor(botId, targetId) {
+        const target = workspaces.deliveryTargetFor(botId, targetId);
+        return target && normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      },
+      // A form requires a live DS Bot binding and a single verified saved
+      // destination for the very same private chat. An alias alone is not proof.
+      secretCardTargetFor(botId, bindingTargetId, dsBotId) {
+        if (!dsBotId) return null;
+        const binding = configuredSessionSyncTargets(workspaces, botId).find((entry) => (
+          entry.targetId === bindingTargetId && entry.dsBotId === dsBotId
+        ));
+        if (!binding) return null;
+        const { conversationKey } = binding;
+        const saved = sessionSyncConfigs(workspaces, botId).filter((entry) => (
+          entry.conversationKey === conversationKey
+        ));
+        if (saved.length !== 1) return null;
+        const { targetId } = saved[0];
+        const target = workspaces.deliveryTargetFor(botId, targetId);
+        if (!privateConversationKeyMatchesTarget(channel, conversationKey, target)) return null;
+        return { targetId, conversationKey, actor: target.route.openId };
+      },
+      sendCard: (botId, text, options) => coreController.deliverProactiveCard(botId, text, options),
+    } : {}),
     ownsBot: (botId) => workspaces.has(botId),
     listBots: () => workspaces.listBotIds(),
     listDsBotBindings: () => workspaces.listDsBotBindings().filter(({ conversationKey }) => (
@@ -432,16 +481,16 @@ export function createDeliveryAdapter({
     )),
     /**
      * Reverse lookup for a session: which conversation of this channel owns it.
-     * Reads only what the channel already keeps (its state file), never the
-     * network, and never throws — an unknown session is simply `null`.
+     * Sync delivery only needs the saved binding. Skip the optional account
+     * lookup there so that routing never has to authenticate for a display name.
      */
-    async describeConversationBySession(sessionId) {
-      const found = await findBySession(workspaces, stateFor, sessionId, channel);
-      if (found === null) return null;
+    async describeConversationBySession(sessionId, { includeBotName = true, requireUnique = false } = {}) {
+      const found = await findBySession(workspaces, stateFor, sessionId, channel, requireUnique);
+      if (!found || found === AMBIGUOUS_SESSION) return found;
       const { botId, binding } = found;
       let botName = null;
       try {
-        if (typeof coreController.describeDeliveryAccount === 'function') {
+        if (includeBotName && typeof coreController.describeDeliveryAccount === 'function') {
           botName = (await coreController.describeDeliveryAccount(botId))?.name ?? null;
         }
       } catch {
@@ -530,12 +579,16 @@ export function createDeliveryAdapter({
       if (!state || typeof state.snapshot !== 'function') {
         throw new TypeError('delivery suggestion state cannot be inspected');
       }
-      const suggestions = deliverySuggestionsFromSessions(channel, state.snapshot()?.sessions);
-      return suggestions.map((suggestion) => normalizeDeliveryTarget(
-        channel,
-        suggestion,
-        { targetIdRequired: false },
-      ));
+      const snapshot = state.snapshot();
+      const authors = snapshot?.authors && typeof snapshot.authors === 'object'
+        && !Array.isArray(snapshot.authors)
+        ? snapshot.authors
+        : {};
+      return deliverySuggestionEntriesFromSessions(channel, snapshot?.sessions)
+        .map(({ suggestion, conversationKey }) => ({
+          ...normalizeDeliveryTarget(channel, suggestion, { targetIdRequired: false }),
+          ...suggestionContext(authors[conversationKey]),
+        }));
     },
     createTarget: (botId, target) => workspaces.createDeliveryTarget(
       botId,
@@ -547,6 +600,13 @@ export function createDeliveryAdapter({
       normalizeDeliveryTarget(channel, replacement, { targetIdRequired: false }),
     ),
     deleteTarget: (botId, targetId) => workspaces.deleteDeliveryTarget(botId, targetId),
+    ...(channel === 'feishu' && typeof coreController.sendProactiveText === 'function' ? {
+      // Deliberately outside normalizeDeliveryTarget: only a live Session
+      // binding can produce this internal target. A draft cannot supply it.
+      sendBoundTopicText: (botId, topic, text, options) => coreController.sendProactiveText(
+        botId, { kind: 'session-topic', route: topic }, text, options,
+      ),
+    } : {}),
     async sendText(botId, target, text, options = {}) {
       const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
       if (typeof coreController.sendProactiveText !== 'function') {

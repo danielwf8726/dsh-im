@@ -1,9 +1,10 @@
 import {
   accumulateFinalAssistantText,
   AssistantTextAccumulator,
-  isDshImInputOrigin,
+  dshImInputOrigin,
   textFromHarnessContent,
 } from '../../src/channels/shared/harness-client.mjs';
+import { ImTurnOrigins, isToolJobCompletion } from '../../src/channels/shared/im-turn-origin.mjs';
 import {
   DEFAULT_DELIVERY_SYNC_SETTINGS,
   normalizeDeliverySyncSettings,
@@ -11,6 +12,8 @@ import {
 } from '../../src/channels/shared/delivery-sync-settings.mjs';
 import { getDeliverySyncSettingsStore } from '../../src/channels/shared/delivery-sync-settings-store.mjs';
 import { deliverSessionSyncMirror } from '../../src/channels/shared/session-sync-registry.mjs';
+import { rootScope } from './root-scope.mjs';
+import { parseFeishuTopicKey } from '../../src/channels/feishu/topic-key.mjs';
 
 /**
  * Where the turn came from, as far as a chat mirror is concerned.
@@ -52,6 +55,8 @@ function sessionIdOf(session) {
  * id and never turns the same messenger turn into a mirrored one.
  */
 export function classifyTurnInput(source, { imOwned = false } = {}) {
+  // A verified job wakeup is already delivered by its initiating IM route.
+  if (imOwned && isToolJobCompletion(source)) return 'im';
   // A notice is Host framing whatever its kind says; `subagent-settled` and
   // future notice kinds must never be echoed as if the reader had typed them.
   if (source?.form === 'notice') return 'internal';
@@ -124,14 +129,20 @@ export function createSessionSyncCoordinator({
 
   // Saved targets keep control of delivery even when all their sync switches
   // are off; an empty sync list must not bypass them through the binding path.
-  const botHasSavedTargets = async (sessionId) => {
+  const bindingPolicy = async (sessionId) => {
     try {
-      const described = await deliveryService.describeConversation(sessionId);
-      if (!described) return false;
+      const described = await deliveryService.describeConversation(sessionId, { includeBotName: false });
+      if (!described) return {};
+      // Feishu's saved user/group targets cannot represent a topic. An
+      // unrelated target on this bot must not suppress a bound topic reply.
+      if (described.channel === 'feishu' && parseFeishuTopicKey(described.conversationKey)) {
+        const { botId, conversationKey } = described;
+        return { expectedTopic: { botId, conversationKey } };
+      }
       const listed = await deliveryService.listTargets(described.botId);
-      return Array.isArray(listed?.targets) && listed.targets.length > 0;
+      return { hasSavedTargets: Array.isArray(listed?.targets) && listed.targets.length > 0 };
     } catch {
-      return false;
+      return {};
     }
   };
 
@@ -181,9 +192,10 @@ export function createSessionSyncCoordinator({
     return results.some((result) => result.status === 'fulfilled');
   };
 
-  // New path: no targets configured, so the address comes from the Session binding.
-  const deliverToBinding = async (sessionId, text, phase, format) => {
-    const attempt = (value) => deliveryService.deliverSessionText(sessionId, text, { format: value });
+  const deliverToBinding = async (sessionId, text, phase, format, expectedTopic) => {
+    const attempt = (value) => deliveryService.deliverSessionText(sessionId, text, {
+      format: value, ...(expectedTopic ? { expectedTopic } : {}),
+    });
     try {
       const result = await attempt(format);
       if (result?.sent === true) return true;
@@ -195,7 +207,8 @@ export function createSessionSyncCoordinator({
       // would otherwise lose the answer entirely, so the same text goes once
       // more as plain. An uncertain send is never repeated — it may already be
       // visible in the chat.
-      if (format === 'plain' || error?.code === 'send-result-unknown' || error?.code === 'cancelled') {
+      if (format === 'plain' || error?.code === 'send-result-unknown' || error?.code === 'cancelled'
+        || (expectedTopic && !error?.formatRejected)) {
         return false;
       }
       try {
@@ -214,10 +227,11 @@ export function createSessionSyncCoordinator({
     // DS Bot bindings can supply sync targets without any saved delivery target,
     // including after rollover when the persisted Session map is still stale.
     const targets = await deliveryService.listSessionSyncTargets?.(sessionId) ?? [];
-    if (targets.length > 0 || await botHasSavedTargets(sessionId)) {
+    const policy = targets.length ? {} : await bindingPolicy(sessionId);
+    if (targets.length > 0 || policy.hasSavedTargets) {
       return deliverToTargets(sessionId, targets, text, phase, format, card ?? {});
     }
-    return deliverToBinding(sessionId, text, phase, format);
+    return deliverToBinding(sessionId, text, phase, format, policy.expectedTopic);
   };
 
   const onUserMessage = async (sessionId, state, event, originHint) => {
@@ -355,17 +369,21 @@ export function createSessionSyncCoordinator({
  * it stays able to consume it, and every later reader of the same event sees
  * the same answer instead of a turn that changes its origin between handlers.
  */
-export function isImOwnedInput(scope, event) {
+function registeredImInput(scope, event, sessionId) {
   const source = event?.data?.source;
-  if (source?.kind !== 'user' || typeof source.rpcId !== 'string' || !source.rpcId) return false;
-  return isDshImInputOrigin(scope, source.rpcId);
+  if (source?.kind !== 'user' || source.form === 'notice') return null;
+  return dshImInputOrigin(scope, sessionId, source.rpcId);
+}
+
+export function isImOwnedInput(scope, event, sessionId) {
+  return registeredImInput(scope, event, sessionId) !== null;
 }
 
 export function installSessionSyncCoordinator(ctx, deliveryService, {
   logger = console,
-  inputScope = ctx?.root ?? ctx,
+  inputScope = rootScope(ctx),
   loadSettings = null,
-  imInputOwnership = isImOwnedInput,
+  imInputOwnership = registeredImInput,
   config = {},
 } = {}) {
   if (typeof ctx?.on !== 'function') {
@@ -379,16 +397,15 @@ export function installSessionSyncCoordinator(ctx, deliveryService, {
     logger,
     loadSettings: readSettings,
   });
+  const origins = new ImTurnOrigins();
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
-    if (!sessionId) return;
-    // Only messenger ownership is decided here, synchronously and without
-    // claiming the id; the coordinator classifies the rest of the turn, and a
-    // message's origin is read from that same message, never from the turn.
-    const origin = event?.type === 'user/message' && imInputOwnership(inputScope, event)
-      ? 'im'
-      : 'other';
-    void coordinator.enqueue(sessionId, event, origin);
+    if (!sessionId || !event) return;
+    // Capture ownership before asynchronous delivery. A job that wakes up
+    // later inherits the original registered route, even after other asks.
+    const input = event.type === 'user/message' ? imInputOwnership(inputScope, event, sessionId) : null;
+    const origin = origins.observe(sessionId, event, input);
+    void coordinator.enqueue(sessionId, event, origin ? 'im' : 'other');
   }, { global: true });
   let disposed = false;
   const close = () => {

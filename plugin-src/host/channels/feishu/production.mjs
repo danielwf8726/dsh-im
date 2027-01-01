@@ -254,6 +254,7 @@ export async function createProductionController(ctx, config = {}, internals = {
       });
       const workspaceScope = createBotWorkspaceScope(harness, {
         dsBot: config.deliveryService?.dsBot,
+        isSessionShared: sessionId => config.deliveryService?.isSessionShared?.(sessionId),
         botId: id, workspaces, state, agentPresetCatalog,
       });
       // 语音是可选渠道能力:凭据读取失败时静默禁用,不阻断机器人连接。
@@ -278,6 +279,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         botOpenId: botConfig.botOpenId,
         groupResponseMode: botConfig.groupResponseMode,
         mentionTopicReply: botConfig.mentionTopicReply,
+        menuOnNew: botConfig.menuOnNew,
         stepPush: botConfig.stepPush,
         stepPushMode: botConfig.stepPushMode,
         stepCardPanels: botConfig.stepCardPanels,

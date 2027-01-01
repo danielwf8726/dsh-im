@@ -44,6 +44,28 @@ function memoryAdapter({ channel = 'telegram', botId = 'bot_one' } = {}) {
   };
 }
 
+test('implicit Session delivery checks all bots and channels without changing identity lookup', async () => {
+  const sends = [];
+  const service = createDeliveryService({ logger: { warn() {} } });
+  const register = (channel, bots) => service.registerAdapter(createDeliveryAdapter({
+    channel,
+    workspaces: { listBotIds: () => Object.keys(bots), has: id => Object.hasOwn(bots, id) },
+    stateFor: async id => ({ snapshot: () => ({ sessions: bots[id] }) }),
+    coreController: { sendProactiveText: (...args) => sends.push(args) },
+  }));
+  const bots = { a: { 'direct:123': 'shared' }, b: { 'direct:456': 'shared' } };
+  register('telegram', bots);
+  assert.equal((await service.describeConversation('shared')).botId, 'a');
+  assert.deepEqual(await service.deliverSessionText('shared', 'private'), { sent: false, reason: 'ambiguous' });
+  delete bots.b;
+  const unregister = register('feishu', { c: { 'p2p:ou_owner:managed:om_dm': 'shared' } });
+  assert.deepEqual(await service.deliverSessionText('shared', 'private'), { sent: false, reason: 'ambiguous' });
+  assert.deepEqual(sends, []);
+  unregister();
+  assert.deepEqual(await service.deliverSessionText('shared', 'ok'), { sent: true });
+  assert.equal(sends.length, 1);
+});
+
 test('DeliveryService shares target CRUD and sending through one adapter', async () => {
   const service = createDeliveryService();
   const adapter = memoryAdapter();
@@ -246,13 +268,34 @@ test('a Session delivery follows the binding instead of a configured target', as
     sent: false,
     reason: 'unroutable',
   });
-  // A legacy `direct:<chatId>:<threadId>` key is reported, never reinterpreted
-  // as a chat: guessing a recipient would drop the thread and message the wrong
-  // place.
-  assert.deepEqual(await service.deliverSessionText('session-legacy', body), {
-    sent: false,
-    reason: 'unroutable',
+  // Preserve the private topic rather than dropping its thread.
+  assert.deepEqual(await service.deliverSessionText('session-legacy', body), { sent: true });
+  assert.deepEqual(sends[2], [
+    'bot_one',
+    { targetId: '__test__', kind: 'topic', route: { chatId: '777', messageThreadId: 42 } },
+    body,
+    { signal: undefined },
+  ]);
+  assert.equal(sends.length, 3);
+  assert.deepEqual(warnings, [
+    '[dsh-im] Session text was not delivered [unbound] session=session-unbound',
+    '[dsh-im] Session text was not delivered [unroutable] session=session-unroutable'
+      + ' channel=telegram conversationKey=unroutable-key',
+  ]);
+  assert.doesNotMatch(warnings.join('\n'), /body that must not be logged/);
+
+  await assert.rejects(service.deliverSessionText('', 'text'), { code: 'bad-request' });
+  await assert.rejects(service.deliverSessionText('session-topic', '   '), { code: 'bad-request' });
+  await assert.rejects(service.deliverSessionText('session-topic', 'text', { format: 'html' }), {
+    code: 'bad-request',
   });
+  const abort = new AbortController();
+  abort.abort();
+  await assert.rejects(service.deliverSessionText('session-topic', 'text', { signal: abort.signal }), {
+    code: 'cancelled',
+  });
+  assert.equal(sends.length, 3);
+});
 
 test('deliverSessionText resolves a rolled-over DS Bot session through dsBot.status()', async () => {
   const service = createDeliveryService({
@@ -282,28 +325,7 @@ test('deliverSessionText resolves a rolled-over DS Bot session through dsBot.sta
     { signal: undefined },
   ]]);
 });
-  assert.equal(sends.length, 2, 'no legacy key reached a chat');
-  assert.deepEqual(warnings, [
-    '[dsh-im] Session text was not delivered [unbound] session=session-unbound',
-    '[dsh-im] Session text was not delivered [unroutable] session=session-unroutable'
-      + ' channel=telegram conversationKey=unroutable-key',
-    '[dsh-im] Session text was not delivered [unroutable] session=session-legacy'
-      + ' channel=telegram conversationKey=direct:777:42',
-  ]);
-  assert.doesNotMatch(warnings.join('\n'), /body that must not be logged/);
 
-  await assert.rejects(service.deliverSessionText('', 'text'), { code: 'bad-request' });
-  await assert.rejects(service.deliverSessionText('session-topic', '   '), { code: 'bad-request' });
-  await assert.rejects(service.deliverSessionText('session-topic', 'text', { format: 'html' }), {
-    code: 'bad-request',
-  });
-  const abort = new AbortController();
-  abort.abort();
-  await assert.rejects(service.deliverSessionText('session-topic', 'text', { signal: abort.signal }), {
-    code: 'cancelled',
-  });
-  assert.equal(sends.length, 2);
-});
 
 test('a group Session receives mirrored text but never a synced question or approval', async () => {
   const target = {
@@ -659,7 +681,8 @@ function approvalAdapter(channel, keys, { present = async () => true } = {}) {
 
 for (const scenario of ['aliases', 'multiple-chats', 'unresolved', 'unsupported', 'failed']) {
   test(`synced questions: ${scenario} routes to one private chat or sends a desktop notice`, async () => {
-    const service = createDeliveryService();
+    const warnings = [];
+    const service = createDeliveryService({ logger: { warn: (message) => warnings.push(message) } });
     const keys = scenario === 'multiple-chats' ? ['p2p:a', 'p2p:b'] : ['p2p:a', 'p2p:a'];
     const { adapter, notices } = approvalAdapter('feishu', keys);
     const offered = [];
@@ -674,8 +697,13 @@ for (const scenario of ['aliases', 'multiple-chats', 'unresolved', 'unsupported'
     service.registerAdapter(adapter);
     assert.equal(await service.presentSessionSyncQuestion('session', { kind: 'question' }), scenario === 'aliases');
     assert.equal(offered.length, ['aliases', 'failed'].includes(scenario) ? 1 : 0);
-    if (scenario === 'aliases') assert.equal(notices.length, 0);
-    else {
+    if (scenario === 'aliases') {
+      assert.equal(notices.length, 0);
+      assert.deepEqual(warnings, []);
+    } else {
+      const code = { unresolved: 'unresolved-target', failed: 'unavailable' }[scenario] ?? scenario;
+      assert.ok(warnings.some((message) => message.includes(`[${code}]`)));
+      assert.doesNotMatch(warnings.join(' '), /p2p:|target1|binding unavailable/);
       assert.equal(notices.length, 2);
       assert.match(notices[0][3], /桌面端回答/);
     }
@@ -735,4 +763,20 @@ test('an unresolved second binding cannot make the first chat look unique', asyn
     completion: new Promise(() => {}),
   }), false);
   assert.equal(first.offers.length + second.offers.length, 0);
+});
+
+test('DeliveryService exposes only display context from suggestion adapters', async () => {
+  const service = createDeliveryService();
+  const adapter = memoryAdapter();
+  adapter.listSuggestions = () => [{
+    kind: 'chat', route: { chatId: '123' },
+    context: { speakerName: ' Speaker ', lastSpokeAt: '2026-01-02T03:04:05.000Z', speakerId: 'do-not-return' },
+  }, {
+    kind: 'chat', route: { chatId: '456' }, context: { speakerId: 'another-id', lastSpokeAt: 'invalid' },
+  }];
+  service.registerAdapter(adapter);
+  assert.deepEqual((await service.listSuggestions('bot_one')).suggestions, [{
+    kind: 'chat', route: { chatId: '123' },
+    context: { speakerName: 'Speaker', lastSpokeAt: '2026-01-02T03:04:05.000Z' },
+  }, { kind: 'chat', route: { chatId: '456' } }]);
 });

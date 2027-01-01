@@ -512,7 +512,7 @@ test('Weixin remembers any authorized private inbound as a connection-test targe
   assert.equal(connectionTestTarget(rejectedFixture.state), null);
 });
 
-test('Weixin returns a registered result file with native context after its existing text path', async (t) => {
+test('Weixin returns a registered result file with native context before the final text', async (t) => {
   const artifact = await committedArtifact(t, 'result.txt', 'weixin-result');
   const fixture = stateFixture();
   fixture.sessions.set('p2p:owner-user', 'session-artifact');
@@ -552,7 +552,7 @@ test('Weixin returns a registered result file with native context after its exis
     { run_id: 'run-artifact' },
   ));
 
-  assert.deepEqual(order, ['text:结果文件已生成。', 'file:result.txt']);
+  assert.deepEqual(order, ['file:result.txt', 'text:结果文件已生成。']);
   assert.equal(bridge.status.artifactsSent, 1);
   assert.deepEqual(receipt, {
     schemaVersion: 1,
@@ -657,6 +657,106 @@ test('Weixin routes Artifact images natively and preserves the shared fallback b
       }]);
       assert.equal(bridge.status.artifactsSent, scenario.expectedOutcome === 'unknown' ? 0 : 1);
       assert.equal(bridge.status.artifactSendErrors, scenario.expectedOutcome === 'unknown' ? 1 : 0);
+    });
+  }
+});
+
+test('Weixin routes Artifact videos natively and preserves the shared fallback boundary', async (t) => {
+  const scenarios = [
+    {
+      name: 'native video',
+      fileName: 'native.mp4',
+      expectedCalls: ['video'],
+      expectedPresentation: 'weixin-video',
+      expectedProviderIds: ['weixin-native-video'],
+    },
+    {
+      name: 'definite video rejection falls back',
+      fileName: 'fallback.mov',
+      videoError: 'artifact-provider-rejected',
+      expectedCalls: ['video', 'file'],
+      expectedPresentation: 'weixin-file',
+      expectedProviderIds: ['weixin-native-file'],
+    },
+    {
+      name: 'rate-limited video never falls back or re-uploads',
+      fileName: 'rate-limited.mp4',
+      videoError: 'artifact-rate-limited',
+      expectedCalls: ['video'],
+      expectedPresentation: 'text-fallback',
+      expectedProviderIds: ['weixin-rate-notice'],
+      expectedOutcome: 'failed',
+    },
+    {
+      name: 'uncertain video never falls back',
+      fileName: 'uncertain.m4v',
+      videoError: 'artifact-delivery-uncertain',
+      expectedCalls: ['video'],
+      expectedPresentation: 'text-fallback',
+      expectedProviderIds: [],
+      expectedOutcome: 'unknown',
+    },
+  ];
+
+  for (const [index, scenario] of scenarios.entries()) {
+    await t.test(scenario.name, async (subtest) => {
+      const artifact = await committedArtifact(subtest, scenario.fileName, Buffer.from([1, 2, 3]));
+      const fixture = stateFixture();
+      fixture.sessions.set('p2p:owner-user', `session-video-route-${index}`);
+      const calls = [];
+      const bridge = new WeixinHarnessBridge({
+        api: {
+          inboundImages: () => [],
+          sendText: async ({ text }) => {
+            if (scenario.videoError !== 'artifact-rate-limited') throw new Error('text intentionally unavailable');
+            assert.match(text, /限流/);
+            return { messageId: 'weixin-rate-notice' };
+          },
+          sendVideo: async ({ file }) => {
+            calls.push('video');
+            assert.equal(file.fileName, scenario.fileName);
+            assert.match(file.mediaType, /^video\//);
+            if (scenario.videoError) {
+              const error = new Error('private video result');
+              error.code = scenario.videoError;
+              throw error;
+            }
+            return { messageId: 'weixin-native-video' };
+          },
+          sendFile: async ({ file }) => {
+            calls.push('file');
+            assert.equal(file.fileName, scenario.fileName);
+            return { messageId: 'weixin-native-file' };
+          },
+        },
+        baseUrl: 'https://ilinkai.weixin.qq.com/',
+        token: 'host-token',
+        ownerUserId: 'owner-user',
+        harness: {
+          sessionExists: async () => true,
+          ask: async (_sessionId, _text, options) => {
+            await options.onArtifact(artifact);
+            return '';
+          },
+        },
+        state: fixture.state,
+        logger: { warn() {}, error() {} },
+      });
+
+      const receipt = await bridge.accept(message(`weixin-video-route-${index}`, '生成视频'));
+
+      assert.deepEqual(calls, scenario.expectedCalls);
+      assert.equal(receipt.presentation, scenario.expectedPresentation);
+      assert.deepEqual(receipt.providerMessageIds, scenario.expectedProviderIds);
+      assert.deepEqual(receipt.artifacts, [{
+        artifactId: artifact.artifactId,
+        outcome: scenario.expectedOutcome ?? 'sent',
+        ...(scenario.expectedOutcome && scenario.videoError
+          ? { reason: scenario.videoError }
+          : {}),
+      }]);
+      assert.equal(bridge.status.artifactsSent, scenario.expectedOutcome ? 0 : 1);
+      assert.equal(bridge.status.artifactSendErrors, scenario.expectedOutcome ? 1 : 0);
     });
   }
 });
@@ -795,6 +895,68 @@ test('Weixin explains that an upload timeout happened before the file was sent',
     outcome: 'failed',
     reason: 'artifact-upload-timeout',
   }]);
+});
+
+test('Weixin defers overflow media and a 继续 reply flushes it without a new Agent turn', async (t) => {
+  const artifacts = [];
+  for (let index = 0; index < 10; index += 1) {
+    artifacts.push(await committedArtifact(t, `overflow-${index}.png`, PNG_BYTES));
+  }
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-overflow');
+  const sent = [];
+  let asks = 0;
+  const bridge = new WeixinHarnessBridge({
+    api: {
+      inboundImages: () => [],
+      sendText: async ({ text, contextToken }) => {
+        sent.push({ type: 'text', text, contextToken });
+        return { messageId: `overflow-text-${sent.length}` };
+      },
+      sendImage: async ({ file, contextToken }) => {
+        sent.push({ type: 'image', name: file.fileName, contextToken });
+        return { messageId: `overflow-image-${sent.length}` };
+      },
+    },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, _text, options) => {
+        asks += 1;
+        for (const artifact of artifacts) await options.onArtifact(artifact);
+        return '十张图片';
+      },
+    },
+    state: fixture.state,
+  });
+
+  await bridge.accept(message('weixin-overflow', '生成十张图片'));
+
+  assert.equal(asks, 1);
+  assert.equal(sent.filter((entry) => entry.type === 'image').length, 9);
+  assert.equal(sent.at(-1).type, 'text');
+  assert.match(sent.at(-1).text, /还有 2 条/);
+
+  fixture.sessions.clear();
+  await bridge.accept(message('overflow-stop', '/stop'));
+  assert.equal(sent.length, 11, 'the command replies without flushing pending media');
+  assert.match(sent.at(-1).text, /没有正在运行的任务/);
+  assert.equal(sent.at(-1).contextToken, 'context-overflow-stop');
+
+  await bridge.accept(message('weixin-overflow-continue', '继续', {
+    context_token: 'context-overflow-continue',
+  }));
+
+  assert.equal(asks, 1, '继续 must only flush pending output');
+  assert.equal(sent.filter((entry) => entry.type === 'image').length, 10);
+  assert.equal(sent.at(-2).type, 'image');
+  assert.equal(sent.at(-2).name, 'overflow-9.png');
+  assert.equal(sent.at(-2).contextToken, 'context-overflow-continue');
+  assert.equal(sent.at(-1).type, 'text');
+  assert.equal(sent.at(-1).text, '十张图片');
+  assert.equal(sent.at(-1).contextToken, 'context-overflow-continue');
 });
 
 test('Weixin sends image-only messages to Harness as structured content', async () => {
@@ -1583,7 +1745,90 @@ test('Weixin answers a multi-question interaction before the original turn queue
   await first;
   assert.deepEqual(asked, ['请分步提问']);
   assert.equal(sent.at(-1).text, '交互完成');
+  assert.equal(sent.at(-1).contextToken, 'context-multi-deliverables');
   assert.equal(sent.find(({ text }) => text.includes('选择交付物')).contextToken, 'context-multi-language');
+});
+
+test('Weixin renews the reply budget and context across six sequential approvals', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-approval');
+  const sent = [];
+  const outcomes = [];
+  const bridge = new WeixinHarnessBridge({
+    api: { sendText: async (request) => sent.push(request) },
+    baseUrl: 'https://ilinkai.weixin.qq.com/',
+    token: 'host-token',
+    ownerUserId: 'owner-user',
+    state: fixture.state,
+    harness: {
+      sessionExists: async () => true,
+      ask: async (sessionId, text, options) => {
+        for (let i = 1; i <= 6; i += 1) {
+          const approvalId = `approval-${i}`;
+          const completed = deferred();
+          await options.onInteraction({
+            kind: 'approval', interactionId: approvalId, rpcId: approvalId, sessionId,
+            payload: {
+              type: 'approval/requested', sessionId, approvalId, toolName: 'bash',
+              callId: `call-${i}`, reason: `审批第 ${i} 项`,
+            },
+            toolCall: { callId: `call-${i}`, name: 'bash', arguments: '{"command":"pwd"}' },
+            respond: async (result) => {
+              outcomes.push(result.value.outcome);
+              completed.resolve();
+              return { accepted: true };
+            },
+          });
+          await completed.promise;
+        }
+        return '全部完成';
+      },
+    },
+  });
+
+  const turn = bridge.accept(message('step-0', '启动审批'));
+  for (let i = 1; i <= 6; i += 1) {
+    await eventually(() => sent.some(({ text }) => text.includes(`审批第 ${i} 项`)), `missing prompt ${i}`);
+    await bridge.accept(message(`step-${i}`, '批准'));
+  }
+  await turn;
+  assert.deepEqual(outcomes, Array(6).fill('allowed-once'));
+  assert.equal(sent.at(-1).text, '全部完成');
+  assert.equal(sent.length, 13);
+  assert.equal(sent[0].contextToken, 'context-step-0');
+  for (let i = 1; i <= 6; i += 1) {
+    assert.equal(sent[2 * i - 1].contextToken, `context-step-${i}`, 'receipt');
+    assert.equal(sent[2 * i].contextToken, `context-step-${i}`, 'next prompt or final reply');
+  }
+});
+
+test('Weixin keeps a newer fast-reply context when an older queued message resumes', async () => {
+  const fixture = stateFixture();
+  fixture.sessions.set('p2p:owner-user', 'session-order');
+  const sent = [];
+  const started = deferred();
+  const finish = deferred();
+  const bridge = new WeixinHarnessBridge({
+    api: { sendText: async request => sent.push(request) },
+    baseUrl: 'https://ilinkai.weixin.qq.com/', token: 'host-token',
+    ownerUserId: 'owner-user', state: fixture.state,
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, text) => {
+        if (text === 'first') { started.resolve(); await finish.promise; }
+        return `answer ${text}`;
+      },
+    },
+  });
+  const first = bridge.accept(message('old-first', 'first'));
+  await started.promise;
+  const queued = bridge.accept(message('old-queued', 'second'));
+  await bridge.accept(message('newer-fast', '/batch'));
+  assert.equal(sent.at(-1).contextToken, 'context-newer-fast');
+  finish.resolve();
+  await Promise.all([first, queued]);
+  assert.deepEqual(sent.filter(x => x.text.startsWith('answer')).map(x => x.contextToken),
+    ['context-newer-fast', 'context-newer-fast']);
 });
 
 test('Weixin consumes an exact rejection as the pending approval response', async () => {

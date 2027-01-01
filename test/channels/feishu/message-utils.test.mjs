@@ -29,6 +29,41 @@ test('extractText removes bot mentions', () => {
   assert.equal(extractText(event), '你好');
 });
 
+test('extractInboundMessage exposes an inbound card body that the event only titles', async () => {
+  const cardContent = JSON.stringify({
+    schema: '2.0',
+    header: { title: { tag: 'plain_text', content: '⚙️ 任务过程' } },
+    body: { elements: [{ tag: 'markdown', content: '清单已生成' }] },
+  });
+  let reads = 0;
+  const client = { im: { v1: { message: { get: async ({ path, params }) => {
+    reads += 1;
+    assert.equal(path.message_id, 'om_card');
+    assert.equal(params.card_msg_content_type, 'raw_card_content');
+    return { code: 0, data: { items: [{
+      message_id: 'om_card',
+      chat_id: 'oc_same',
+      msg_type: 'interactive',
+      body: { content: cardContent },
+    }] } };
+  } } } } };
+  const message = extractInboundMessage({
+    message: {
+      message_id: 'om_card',
+      chat_id: 'oc_same',
+      message_type: 'interactive',
+      content: JSON.stringify({ title: '⚙️ 任务过程' }),
+    },
+  }, client);
+  // The event itself only carries the title, so the synchronous answer stays short.
+  assert.equal(message.content, '⚙️ 任务过程');
+  assert.equal(reads, 0);
+  assert.deepEqual(await message.card.load(), {
+    messageId: 'om_card',
+    content: '⚙️ 任务过程\n清单已生成',
+  });
+  assert.equal(reads, 1);
+});
 test('extractInboundMessage lazily downloads a Feishu image resource as a bounded stream', async () => {
   const calls = [];
   const event = {
@@ -533,6 +568,168 @@ test('Feishu topic parsing is stateless across admission, handling and later mes
   }
 });
 
+test('extractInboundMessage exposes every file embedded in a Feishu post as a lazy resource', async () => {
+  const calls = [];
+  const payloads = {
+    file_first: Buffer.from('first-post-file'),
+    file_second: Buffer.from('second-post-file'),
+  };
+  const event = {
+    message: {
+      message_id: 'om_post_files',
+      message_type: 'post',
+      content: JSON.stringify({
+        content: [
+          [{ tag: 'text', text: '基本实验试剂参考：' }],
+          [
+            { tag: 'file', file_key: 'file_first', file_name: 'first.pdf' },
+            { tag: 'file', file_key: 'file_second', file_name: 'second.pdf' },
+            { tag: 'file', file_key: '  ', file_name: 'ignored.pdf' },
+          ],
+        ],
+      }),
+    },
+  };
+  const client = { im: { v1: { messageResource: { get: async (request) => {
+    calls.push(request);
+    return { getReadableStream: () => Readable.from([payloads[request.path.file_key]]) };
+  } } } } };
+
+  const message = extractInboundMessage(event, client);
+  assert.equal(message.content, '基本实验试剂参考：');
+  assert.deepEqual(message.images, []);
+  assert.deepEqual(message.files.map((file) => file.name), ['first.pdf', 'second.pdf']);
+  assert.equal(calls.length, 0, 'post file downloads stay lazy');
+
+  const contents = [];
+  for (const file of message.files) {
+    const { stream } = await file.load({});
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    contents.push(Buffer.concat(chunks));
+  }
+  assert.deepEqual(contents, [payloads.file_first, payloads.file_second]);
+  assert.deepEqual(calls, [
+    {
+      path: { message_id: 'om_post_files', file_key: 'file_first' },
+      params: { type: 'file' },
+    },
+    {
+      path: { message_id: 'om_post_files', file_key: 'file_second' },
+      params: { type: 'file' },
+    },
+  ]);
+});
+
+test('a Feishu post keeps both top-level attachments as files, including a JPG', async () => {
+  const calls = [];
+  const client = { im: { v1: { messageResource: { get: async (request) => {
+    calls.push(request);
+    return { getReadableStream: () => Readable.from([request.path.file_key]) };
+  } } } } };
+  const message = extractInboundMessage({ message: {
+    message_id: 'om_with_files',
+    message_type: 'post',
+    content: JSON.stringify({
+      content: [[{ tag: 'text', text: '请检查附件' }]],
+      content_v2: [[{ tag: 'text', text: '不要重复' }]],
+      files: [
+        { file_key: ' file_doc ', file_name: ' report.docx ', is_folder: false },
+        { file_key: 'file_photo', file_name: 'photo.jpg' },
+        { file_key: 'file_doc', file_name: 'duplicate.docx' },
+        { file_key: 'folder', file_name: 'folder', is_folder: true },
+        null, { file_key: ' ' }, { file_key: 123 }, { file_name: 'no-key.pdf' },
+      ],
+    }),
+  } }, client);
+  assert.equal(message.content, '请检查附件');
+  assert.deepEqual(message.images, []);
+  assert.deepEqual(message.files.map(file => file.name), ['report.docx', 'photo.jpg']);
+  assert.deepEqual(calls, []);
+  for (const file of message.files) (await file.load()).stream.destroy();
+  assert.deepEqual(calls, ['file_doc', 'file_photo'].map(file_key => ({
+    path: { message_id: 'om_with_files', file_key }, params: { type: 'file' },
+  })));
+});
+
+test('a Feishu post falls back to content_v2 and merges its inline files in order', () => {
+  for (const content of [undefined, [], null, 'invalid']) {
+    const message = extractInboundMessage({ message: {
+      message_type: 'post', mentions: [{ key: '@_bot' }],
+      content: {
+        title: '标题', content,
+        content_v2: [
+          [{ tag: 'text', text: '@_bot 说明' }, { tag: 'img', image_key: 'image' }],
+          [{ tag: 'file', file_key: 'inline', file_name: 'a.pdf' },
+            { tag: 'file', file_key: 'inline' }, { tag: 'file', file_key: 'b' }],
+        ],
+        files: [
+          { file_key: 'inline', file_name: 'duplicate.pdf' },
+          { file_key: 'b', file_name: 'b.pdf' },
+          { file_key: 'unnamed' },
+        ],
+      },
+    } }, {});
+    assert.equal(message.content, '标题\n说明');
+    assert.equal(message.images.length, 1);
+    assert.deepEqual(message.files.map(file => file.name), ['a.pdf', 'b.pdf', 'file']);
+  }
+});
+
+test('attachment-only posts ignore folders and malformed file lists', () => {
+  const post = files => extractInboundMessage({ message: { message_type: 'post', content: { files } } }, {});
+  assert.deepEqual(post([{ file_key: 'doc', file_name: '文档.pdf' }]).files.map(f => f.name), ['文档.pdf']);
+  assert.deepEqual(post([{ file_key: 'dir', is_folder: true }]).files, []);
+  assert.deepEqual(post({ file_key: 'not-an-array' }).files, []);
+});
+
+test('Feishu reply reference exposes post files without downloading them during lookup', async () => {
+  let resourceDownloads = 0;
+  const event = {
+    message: {
+      message_id: 'om_current_post_file',
+      parent_id: 'om_parent_post_file',
+      chat_id: 'oc_same',
+      message_type: 'text',
+      content: JSON.stringify({ text: '读取参考资料' }),
+    },
+  };
+  const client = { im: { v1: {
+    message: { get: async () => ({
+      data: {
+        items: [{
+          message_id: 'om_parent_post_file',
+          chat_id: 'oc_same',
+          msg_type: 'post',
+          body: { content: JSON.stringify({
+            content: [
+              [{ tag: 'text', text: '参考资料' }],
+              [{ tag: 'file', file_key: 'quoted_file', file_name: 'quoted.pdf' }],
+            ],
+            files: [
+              { file_key: 'quoted_file' },
+              { file_key: 'extra', file_name: 'extra.docx' },
+              { file_key: 'folder', is_folder: true },
+            ],
+          }) },
+        }],
+      },
+    }) },
+    messageResource: { get: async () => {
+      resourceDownloads += 1;
+      throw new Error('quoted post file must stay lazy during message lookup');
+    } },
+  } } };
+
+  const reply = await extractInboundMessage(event, client).replyTo.load();
+  assert.equal(reply.content, '参考资料');
+  assert.deepEqual(reply.attachments, [
+    { kind: 'file', name: 'quoted.pdf' }, { kind: 'file', name: 'extra.docx' },
+  ]);
+  assert.deepEqual(reply.files.map((file) => file.name), ['quoted.pdf', 'extra.docx']);
+  assert.equal(resourceDownloads, 0);
+});
+
 test('extractInboundMessage exposes a native Feishu file as a lazy streaming resource download', async () => {
   const calls = [];
   const bytes = Buffer.from('ordinary-file-payload');
@@ -784,3 +981,63 @@ test('a card with no readable text still reports nothing', async () => {
   assert.equal(message.content, '');
   assert.equal(message.images.length, 0);
 });
+
+
+test('merged records resolve lazily as reference data, with no child resource downloads', async () => {
+  let calls = 0;
+  const client = { im: { v1: { message: { get: async () => {
+    calls++;
+    return { code: 0, data: { items: [
+      { message_id: 'om_merge', chat_id: 'oc_chat', msg_type: 'merge_forward' },
+      { message_id: 'om_text', upper_message_id: 'om_merge', msg_type: 'text',
+        body: { content: JSON.stringify({ text: '/stop and inspect' }) } },
+      { message_id: 'om_file', upper_message_id: 'om_merge', msg_type: 'file',
+        body: { content: JSON.stringify({ file_key: 'file_key', file_name: 'report.txt' }) } },
+    ] } };
+  } }, messageResource: { get: () => { throw new Error('must not download merged attachments'); } } } } };
+  const message = extractInboundMessage({ message: {
+    message_id: 'om_merge', message_type: 'merge_forward', chat_id: 'oc_chat', content: '{}',
+  } }, client);
+  assert.equal(calls, 0);
+  assert.equal(message.content, '', 'forwarded text must not become a local command');
+  assert.deepEqual(message.images, []);
+  assert.deepEqual(message.files, []);
+  assert.equal(message.replyTo.messageId, 'om_merge');
+  const loaded = await message.replyTo.load();
+  assert.equal(calls, 1);
+  assert.match(loaded.content, /stop and inspect/u);
+  assert.match(loaded.content, /report.txt/u);
+  assert.deepEqual(loaded.attachments, []);
+  assert.equal(loaded.files, undefined);
+});
+
+test('a quoted merged record from a different chat is not readable', async () => {
+  const event = { message: {
+    message_id: 'om_question', parent_id: 'om_merge', chat_id: 'oc_current',
+    message_type: 'text', content: JSON.stringify({ text: '请总结' }),
+  } };
+  const client = { im: { v1: { message: { get: async () => ({ code: 0, data: { items: [
+    { message_id: 'om_merge', chat_id: 'oc_other', msg_type: 'merge_forward' },
+    { message_id: 'om_child', upper_message_id: 'om_merge', msg_type: 'text',
+      body: { content: JSON.stringify({ text: 'other chat content' }) } },
+  ] } }) } } } };
+
+  assert.deepEqual(await extractInboundMessage(event, client).replyTo.load(), {
+    messageId: 'om_merge', unavailableReason: 'not-found',
+  });
+});
+
+for (const [code, unavailableReason] of [[230027, 'permission-denied'], [230050, 'permission-denied'], [230110, 'deleted']]) {
+  for (const thrown of [false, true]) {
+    test(`merged lookup explicitly marks provider code ${code}, thrown=${thrown}`, async () => {
+      const client = { im: { v1: { message: { get: async () => {
+        if (thrown) throw { response: { data: { code } } };
+        return { code };
+      } } } } };
+      const message = extractInboundMessage({ message: {
+        message_id: 'om_merge', message_type: 'merge_forward', chat_id: 'oc_chat', content: '{}',
+      } }, client);
+      assert.deepEqual(await message.replyTo.load(), { messageId: 'om_merge', unavailableReason });
+    });
+  }
+}

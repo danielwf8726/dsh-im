@@ -819,6 +819,26 @@
       ]
     },
     {
+      "login": "yanhui-channel",
+      "name": "衍辉channel",
+      "avatar_url": "https://avatars.githubusercontent.com/u/31248841",
+      "profile": "https://github.com/yanhui-channel",
+      "contributions": [
+        {
+          "type": "code",
+          "url": "https://github.com/xmanrui/dsh-im/pull/743"
+        },
+        {
+          "type": "doc",
+          "url": "https://github.com/xmanrui/dsh-im/pull/743"
+        },
+        {
+          "type": "test",
+          "url": "https://github.com/xmanrui/dsh-im/pull/743"
+        }
+      ]
+    },
+    {
       "login": "yhay81",
       "name": "Yusuke Hayashi",
       "avatar_url": "https://avatars.githubusercontent.com/u/11132792",
@@ -879,6 +899,42 @@
         {
           "type": "translation",
           "url": "https://github.com/xmanrui/dsh-im/commit/dcd7cd64d80bd246e5e85912a7ee62a2d4572c05"
+        }
+      ]
+    },
+    {
+      "login": "starskyzheng",
+      "name": "starskyzheng",
+      "avatar_url": "https://avatars.githubusercontent.com/u/12579814",
+      "profile": "https://github.com/starskyzheng",
+      "contributions": [
+        {
+          "type": "code",
+          "url": "https://github.com/xmanrui/dsh-im/pull/534"
+        },
+        {
+          "type": "test",
+          "url": "https://github.com/xmanrui/dsh-im/pull/534"
+        }
+      ]
+    },
+    {
+      "login": "ZhangjiaxinGZS",
+      "name": "Jiaxin",
+      "avatar_url": "https://avatars.githubusercontent.com/u/187551101",
+      "profile": "https://github.com/ZhangjiaxinGZS",
+      "contributions": [
+        {
+          "type": "code",
+          "url": "https://github.com/xmanrui/dsh-im/pull/709"
+        },
+        {
+          "type": "doc",
+          "url": "https://github.com/xmanrui/dsh-im/pull/709"
+        },
+        {
+          "type": "test",
+          "url": "https://github.com/xmanrui/dsh-im/pull/709"
         }
       ]
     }
